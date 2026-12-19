@@ -395,6 +395,7 @@ var GoogleOAuthFlow = class {
 };
 
 // src/uploader.ts
+var import_buffer = require("buffer");
 var import_obsidian2 = require("obsidian");
 var GoogleDriveUploader = class {
   constructor(config) {
@@ -476,7 +477,7 @@ var GoogleDriveUploader = class {
       const accessToken = await this.ensureValidToken();
       const folderId = await this.ensureFolder(folderPath);
       const arrayBuffer = await file.arrayBuffer();
-      const base64Content = this.arrayBufferToBase64(arrayBuffer);
+      const base64Content = import_buffer.Buffer.from(arrayBuffer).toString("base64");
       onProgress == null ? void 0 : onProgress({
         stage: "uploading",
         message: "Uploading to Google Drive...",
@@ -594,18 +595,20 @@ Content-Transfer-Encoding: base64\r
     let cumulativePath = "";
     for (const folderName of parts) {
       cumulativePath += "/" + folderName;
-      const cached = this.folderIdCache.get(cumulativePath);
-      if (cached) {
-        parentId = cached;
-        continue;
+      const parent = parentId;
+      let pending = this.folderIdCache.get(cumulativePath);
+      if (!pending) {
+        pending = this.findFolder(folderName, parent).then((id) => id != null ? id : this.createFolder(folderName, parent));
+        this.folderIdCache.set(cumulativePath, pending);
       }
-      const existingId = await this.findFolder(folderName, parentId);
-      if (existingId) {
-        parentId = existingId;
-      } else {
-        parentId = await this.createFolder(folderName, parentId);
+      try {
+        parentId = await pending;
+      } catch (error) {
+        if (this.folderIdCache.get(cumulativePath) === pending) {
+          this.folderIdCache.delete(cumulativePath);
+        }
+        throw error;
       }
-      this.folderIdCache.set(cumulativePath, parentId);
     }
     return parentId;
   }
@@ -619,32 +622,38 @@ Content-Transfer-Encoding: base64\r
    * Find a folder by name
    */
   async findFolder(name, parentId) {
-    try {
-      const accessToken = await this.ensureValidToken();
-      const escapedName = this.escapeQueryValue(name);
-      const query = `name='${escapedName}' and '${parentId}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`;
+    var _a;
+    const accessToken = await this.ensureValidToken();
+    const query = `name='${this.escapeQueryValue(name)}' and '${parentId}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`;
+    const params = new URLSearchParams({ q: query, fields: "nextPageToken,incompleteSearch,files(id)" });
+    const seen = /* @__PURE__ */ new Set();
+    while (true) {
       const response = await this.withTimeout((0, import_obsidian2.requestUrl)({
-        url: `${this.API_URL}/files?q=${encodeURIComponent(query)}&fields=files(id)`,
+        url: `${this.API_URL}/files?${params}`,
         method: "GET",
-        headers: {
-          "Authorization": `Bearer ${accessToken}`
-        }
+        headers: { Authorization: `Bearer ${accessToken}` }
       }));
-      if (response.status === 200) {
-        const data = response.json;
-        if (data.files && Array.isArray(data.files) && data.files.length > 0 && data.files[0].id) {
-          return data.files[0].id;
-        }
+      const data = response.json;
+      if (response.status !== 200 || !Array.isArray(data == null ? void 0 : data.files) || data.incompleteSearch) {
+        throw new Error("Drive folder search failed or was incomplete.");
       }
-      return null;
-    } catch (error) {
-      return null;
+      if (data.files.length) {
+        const id = (_a = data.files[0]) == null ? void 0 : _a.id;
+        if (typeof id !== "string" || !id.trim()) throw new Error("Missing Drive folder ID.");
+        return id;
+      }
+      const token = data.nextPageToken;
+      if (token == null) return null;
+      if (typeof token !== "string" || !token || seen.has(token)) throw new Error("Invalid Drive page token.");
+      seen.add(token);
+      params.set("pageToken", token);
     }
   }
   /**
    * Create a new folder
    */
   async createFolder(name, parentId) {
+    var _a;
     const accessToken = await this.ensureValidToken();
     const metadata = {
       name,
@@ -660,7 +669,7 @@ Content-Transfer-Encoding: base64\r
       },
       body: JSON.stringify(metadata)
     }));
-    if (response.status !== 200) {
+    if (response.status !== 200 || typeof ((_a = response.json) == null ? void 0 : _a.id) !== "string" || !response.json.id.trim()) {
       throw new Error(`Folder creation failed: ${response.status}`);
     }
     return response.json.id;
@@ -715,19 +724,6 @@ Content-Transfer-Encoding: base64\r
     this.config.accessToken = "";
     this.config.refreshToken = "";
     this.config.tokenExpiresAt = 0;
-  }
-  /**
-   * Convert ArrayBuffer to base64 (chunked to avoid O(n²) string concatenation)
-   */
-  arrayBufferToBase64(buffer) {
-    const bytes = new Uint8Array(buffer);
-    const CHUNK_SIZE = 8192;
-    const chunks = [];
-    for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-      const slice = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
-      chunks.push(String.fromCharCode.apply(null, slice));
-    }
-    return btoa(chunks.join(""));
   }
 };
 
